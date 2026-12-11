@@ -298,6 +298,81 @@ await check('assisted practice shows the recent turns, marks the one to compare,
   await page.context().close();
 });
 
+// Sound on, effects off: every buffer that starts playing is a letter.
+const SOUND = { ...ONBOARDED, 'nback.settings.v1': { mode: 'dual', length: 'short', interval: 1500, stimulusMs: 300, sound: true, tones: false, tutorialVoice: false } };
+const spyOnAudio = () => {
+  window.__spoken = [];
+  window.__buffers = 0;
+  window.__files = [];
+  window.speechSynthesis.speak = (u) => { window.__spoken.push(u.text); };
+  const start = window.AudioBufferSourceNode.prototype.start;
+  window.AudioBufferSourceNode.prototype.start = function (...args) { window.__buffers++; return start.apply(this, args); };
+  const play = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function (...args) { window.__files.push(this.src.split('/').pop()); return play.apply(this, args); };
+};
+const audioState = page => page.evaluate(async () => {
+  const { audio } = await import('./js/state.js');
+  return { ready: audio.ready, clips: audio.buffers.size, effects: audio.sfxBuffers.size, spoken: window.__spoken, buffers: window.__buffers, files: window.__files };
+});
+
+await check('letters are the bundled recordings even when files are answered the way the iOS app answers them', async () => {
+  const page = await open(SOUND);
+  // the iOS shell answers a plain request for a media file with no HTTP status; a byte-range request gets a normal answer
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    window.fetch = (url, init) => (String(url).endsWith('.mp3') && !(init && init.headers && init.headers.Range) ? Promise.resolve(Response.error()) : real(url, init));
+  });
+  await page.addInitScript(spyOnAudio);
+  await page.reload();
+  await page.waitForSelector('#app');
+  await page.click('#btn-start');
+  await waitScreen(page, 'play');
+  await page.waitForFunction(() => window.__buffers >= 3, null, { timeout: 20000 });
+  const a = await audioState(page);
+  assert.deepEqual([a.ready, a.clips, a.effects], [true, 8, 8], 'all eight letters and all eight effects are decoded');
+  assert.deepEqual(a.spoken, [], 'the device voice is never used');
+  assert.deepEqual(a.files, [], 'decoded clips play directly');
+  await page.context().close();
+});
+
+await check('if the recordings cannot be decoded, the same files play through a media element, still not the device voice', async () => {
+  const page = await open(SOUND);
+  // scripted loads of the clips fail outright; ordinary media loading still works
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    window.fetch = (url, init) => (String(url).endsWith('.mp3') ? Promise.reject(new TypeError('Load failed')) : real(url, init));
+    const xhrOpen = XMLHttpRequest.prototype.open;
+    const xhrSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url, ...rest) { this.__blocked = String(url).endsWith('.mp3'); return xhrOpen.call(this, method, url, ...rest); };
+    XMLHttpRequest.prototype.send = function (...args) { if (this.__blocked) setTimeout(() => this.dispatchEvent(new Event('error'))); else xhrSend.apply(this, args); };
+  });
+  await page.addInitScript(spyOnAudio);
+  await page.reload();
+  await page.waitForSelector('#app');
+  await page.click('#btn-start');
+  await waitScreen(page, 'play', 12000);
+  await page.waitForFunction(() => window.__files.length >= 3, null, { timeout: 20000 });
+  await page.waitForTimeout(500);
+  const a = await audioState(page);
+  assert.equal(a.clips, 0, 'nothing could be decoded');
+  assert.ok(a.files.every(f => /^[CHKLQRST]\.mp3$/.test(f)), 'each letter plays its own recording (saw ' + a.files.join(' ') + ')');
+  assert.deepEqual(a.spoken, [], 'the device voice is still not used');
+  await page.context().close();
+});
+
+await check('the "Device voice" setting says the letter, not "capital L"', async () => {
+  const page = await open({ ...ONBOARDED, 'nback.settings.v1': { ...SOUND['nback.settings.v1'], voice: 'device' } });
+  await page.addInitScript(spyOnAudio);
+  await page.reload();
+  await page.waitForSelector('#app');
+  await page.click('#btn-start');
+  await waitScreen(page, 'play');
+  await page.waitForFunction(() => window.__spoken.length >= 2, null, { timeout: 20000 });
+  const a = await audioState(page);
+  assert.ok(a.spoken.every(t => /^[chklqrst]$/.test(t)), 'lower-case letters go to the speech engine (saw ' + a.spoken.join(' ') + ')');
+  await page.context().close();
+});
+
 await check('missing every target at Position drops nothing below 1 and explains what is needed', async () => {
   const page = await open({ ...FAST, 'nback.settings.v1': { ...FAST['nback.settings.v1'], levels: { position: 2 } } });
   await page.click('#btn-start');

@@ -1,7 +1,50 @@
-// Letter playback. Pre-decoded audio buffers through Web Audio for near-zero
-// latency, with speech synthesis as a fallback if a file fails to load.
+// Letter playback. The letters are recordings bundled with the app. They are
+// decoded up front and played through Web Audio for near-zero latency. If a
+// clip is not decoded, the same recording plays through a media element, and
+// only if that fails too does the device's own speech step in.
 
 export const SFX = ['good', 'bad', 'missed', 'tick', 'go', 'levelup', 'complete', 'achievement'];
+
+function xhrBytes(url) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url);
+    xhr.responseType = 'arraybuffer';
+    // a local file can report status 0 and still deliver its bytes; an error page is not audio
+    xhr.onload = () => {
+      const fine = xhr.status === 0 || (xhr.status >= 200 && xhr.status < 300);
+      if (fine && xhr.response && xhr.response.byteLength) resolve(xhr.response);
+      else reject(new Error(`no data (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error('request failed'));
+    xhr.send();
+  });
+}
+
+/**
+ * The bytes of a bundled audio file.
+ *
+ * In the iOS app, a plain request for a media file is answered without an HTTP
+ * status, which fetch reports as a failure even though the file is there. So a
+ * response is judged by whether it carries data, and when it does not, the
+ * file is asked for again as a byte range (answered normally), then by XHR.
+ */
+export async function loadBytes(url, env = globalThis) {
+  const attempts = [
+    () => env.fetch(url),
+    () => env.fetch(url, { headers: { Range: 'bytes=0-' } }),
+  ];
+  for (const attempt of attempts) {
+    try {
+      const res = await attempt();
+      if (res.ok || res.status === 0) {
+        const data = await res.arrayBuffer();
+        if (data.byteLength) return data;
+      }
+    } catch { /* try the next way */ }
+  }
+  return (env.xhrBytes || xhrBytes)(url);
+}
 
 export class LetterAudio {
   constructor(letters, basePath = 'audio/') {
@@ -17,6 +60,7 @@ export class LetterAudio {
     this.muted = false;
     this.ready = false;
     this.failed = false;
+    this.fileEl = null; // media element used when a clip is not decoded
   }
 
   ensureContext() {
@@ -39,7 +83,8 @@ export class LetterAudio {
   /** Call from a user gesture so mobile browsers let the context run. */
   async unlock() {
     const ctx = this.ensureContext();
-    if (ctx && ctx.state === 'suspended') {
+    // "suspended" until a gesture; iOS also parks it as "interrupted" after a call or a trip to the background
+    if (ctx && ctx.state !== 'running') {
       try { await ctx.resume(); } catch { /* ignore */ }
     }
   }
@@ -48,9 +93,7 @@ export class LetterAudio {
     const ctx = this.ensureContext();
     if (!ctx) return false;
     const results = await Promise.allSettled(this.letters.map(async (letter) => {
-      const res = await fetch(`${this.basePath}${letter}.mp3`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.arrayBuffer();
+      const data = await loadBytes(`${this.basePath}${letter}.mp3`);
       const buffer = await new Promise((resolve, reject) => {
         // callback form for older Safari
         ctx.decodeAudioData(data, resolve, reject);
@@ -73,9 +116,7 @@ export class LetterAudio {
     const ctx = this.ensureContext();
     if (!ctx) return false;
     const results = await Promise.allSettled(SFX.map(async (name) => {
-      const res = await fetch(`${this.basePath}sfx/${name}.mp3`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.arrayBuffer();
+      const data = await loadBytes(`${this.basePath}sfx/${name}.mp3`);
       const buffer = await new Promise((resolve, reject) => ctx.decodeAudioData(data, resolve, reject));
       this.sfxBuffers.set(name, buffer);
     }));
@@ -92,21 +133,40 @@ export class LetterAudio {
     if (this.muted) return;
     const buffer = this.buffers.get(letter);
     if (buffer && this.ctx) {
-      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+      if (this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
       const src = this.ctx.createBufferSource();
       src.buffer = buffer;
       src.connect(this.gain);
       src.start();
       return;
     }
-    this.speak(letter);
+    this.playFile(letter);
   }
 
+  /** The same recording through a media element, for when the clip is not decoded (yet). */
+  playFile(letter) {
+    let spoken = false;
+    const giveUp = () => { if (!spoken) { spoken = true; this.speak(letter); } };
+    try {
+      if (this.fileEl) { this.fileEl.onerror = null; this.fileEl.pause(); }
+      const el = new Audio(`${this.basePath}${letter}.mp3`);
+      el.volume = this.volume;
+      el.onerror = giveUp;
+      this.fileEl = el;
+      const started = el.play();
+      if (started && started.catch) started.catch(giveUp);
+    } catch {
+      giveUp();
+    }
+  }
+
+  /** The device's own voice: the "Device voice" setting, or the last resort when a recording cannot play. */
   speak(letter) {
     if (!('speechSynthesis' in window)) return;
     try {
       window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(letter);
+      // lower case, or some voices announce "capital L"
+      const u = new SpeechSynthesisUtterance(String(letter).toLowerCase());
       u.lang = 'en-US';
       u.rate = 0.9;
       u.volume = this.volume;
@@ -118,7 +178,7 @@ export class LetterAudio {
   sfx(kind) {
     const buffer = this.sfxBuffers.get(kind);
     if (buffer && this.ctx) {
-      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+      if (this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
       const src = this.ctx.createBufferSource();
       src.buffer = buffer;
       src.connect(this.sfxGain);

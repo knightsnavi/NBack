@@ -104,8 +104,8 @@ export async function startSession() {
   if (!audio.sfxReady) audio.preloadSfx();
   if (s.sound && s.voice === 'recorded' && !audio.ready && !audio.failed) {
     toast('Loading voice…', 1200);
-    const ok = await Promise.race([audio.preload(), sleep(4000).then(() => false)]);
-    if (!ok && my === token) toast('Using device speech for letters', 2000);
+    // if this takes too long, letters still play from the same recordings, just not pre-decoded
+    await Promise.race([audio.preload(), sleep(4000)]);
   }
   if (my !== token) return false;
 

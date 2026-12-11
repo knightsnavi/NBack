@@ -1,0 +1,82 @@
+name: iOS audio check (temporary)
+
+# One-off diagnostic: loads the letter recordings inside the real iOS web view and prints what
+# happened as a screenshot in the log.
+on:
+  workflow_dispatch:
+
+jobs:
+  ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Add a probe to this checkout only
+        run: |
+          cat > probe.html <<'PROBE'
+          <script>
+            localStorage.setItem("nback.onboarded.v1", "true");
+            localStorage.setItem("nback.meta.v1", JSON.stringify({ watchedVideo: true }));
+            localStorage.setItem("nback.settings.v1", JSON.stringify({ mode: "dual", levels: { dual: 1 }, tones: false }));
+            window.__spoken = []; window.__buffers = 0; window.__files = [];
+            window.addEventListener("load", () => {
+              try { window.speechSynthesis.speak = (u) => { window.__spoken.push(u.text); }; } catch (e) {}
+              try { const st = AudioBufferSourceNode.prototype.start; AudioBufferSourceNode.prototype.start = function (...a) { window.__buffers++; return st.apply(this, a); }; } catch (e) {}
+              try { const pl = HTMLMediaElement.prototype.play; HTMLMediaElement.prototype.play = function (...a) { window.__files.push(this.src.split("/").pop()); return pl.apply(this, a); }; } catch (e) {}
+            });
+            const out = {};
+            const show = () => {
+              let d = document.getElementById("probe");
+              if (!d) { d = document.createElement("div"); d.id = "probe"; d.style = "position:fixed;left:6px;right:6px;top:120px;z-index:99999;background:#000;color:#0f0;font:15px/1.35 monospace;padding:8px;white-space:pre-wrap;word-break:break-all"; document.body.appendChild(d); }
+              d.textContent = Object.entries({ ...out, spoken: window.__spoken.join(""), buffers: window.__buffers, files: window.__files.join(" ") }).map(([k, v]) => k + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n");
+            };
+            const probe = async (label, fn) => { try { out[label] = await fn(); } catch (e) { out[label] = "ERR " + (e && e.message); } show(); };
+            setTimeout(async () => {
+              await probe("plain", async () => { const r = await fetch("audio/C.mp3"); const b = await r.arrayBuffer(); return [r.status, r.ok, r.type, b.byteLength]; });
+              await probe("ranged", async () => { const r = await fetch("audio/C.mp3", { headers: { Range: "bytes=0-" } }); const b = await r.arrayBuffer(); return [r.status, r.ok, b.byteLength]; });
+              await probe("xhr", () => new Promise((res, rej) => { const x = new XMLHttpRequest(); x.open("GET", "audio/C.mp3"); x.responseType = "arraybuffer"; x.onload = () => res([x.status, x.response && x.response.byteLength]); x.onerror = () => rej(new Error("xhr error")); x.send(); }));
+              const { audio } = await import("./js/state.js");
+              await probe("letters", async () => { const ok = await audio.preload(); return [ok, audio.buffers.size, audio.ctx && audio.ctx.state]; });
+              await probe("effects", async () => { const ok = await audio.preloadSfx(); return [ok, audio.sfxBuffers.size]; });
+            }, 4000);
+            setTimeout(() => document.querySelector("#btn-start").click(), 40000);
+            setInterval(show, 2000);
+          </script>
+          PROBE
+          node -e '
+            const fs = require("fs");
+            const html = fs.readFileSync("www/index.html", "utf8");
+            if (!html.includes("</head>")) throw new Error("no head");
+            fs.writeFileSync("www/index.html", html.replace("</head>", () => fs.readFileSync("probe.html", "utf8") + "</head>"));
+          '
+
+      - name: Sync and build
+        run: |
+          npm ci
+          npx cap sync ios
+          set -o pipefail
+          xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/ios-build" CODE_SIGNING_ALLOWED=NO build 2>&1 | tail -5
+
+      - name: Run on an iPhone
+        run: |
+          APP=$(find "$RUNNER_TEMP/ios-build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name '*.app' | head -1)
+          pick() { xcrun simctl list devices available -j | jq -r --arg k "$1" '[.devices | to_entries | sort_by(.key)[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith($k))] | last | .udid'; }
+          dump() { sips -Z 1100 -s format jpeg -s formatOptions 60 "$1" --out "$1.jpg" >/dev/null; echo "IMG-BEGIN $2"; base64 -i "$1.jpg" | fold -w 160; echo "IMG-END $2"; }
+          udid=$(pick "iPhone 16")
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b >/dev/null
+          xcrun simctl install "$udid" "$APP"
+          xcrun simctl launch "$udid" com.knightsnavi.nback
+          sleep 32
+          xcrun simctl io "$udid" screenshot probe-loaded.png
+          sleep 45
+          xcrun simctl io "$udid" screenshot probe-playing.png
+          xcrun simctl shutdown "$udid"
+          dump probe-loaded.png loaded
+          dump probe-playing.png playing

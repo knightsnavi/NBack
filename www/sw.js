@@ -1,5 +1,5 @@
 /* NBack Trainer service worker: offline app shell + daily reminder check. */
-const VERSION = 'nback-v8';
+const VERSION = 'nback-v9';
 const ASSETS = [
   './',
   './index.html',
